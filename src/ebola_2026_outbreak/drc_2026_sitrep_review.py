@@ -159,7 +159,7 @@ class HeldReport(NamedTuple):
     """A report held for review, as listed in the run's issue.
 
     `review_path` is relative to the repository root. `unread` counts the
-    open cells flagged `text_unread`.
+    rows with an open cell flagged `text_unread`.
     """
 
     report_date: str
@@ -575,15 +575,18 @@ def issue_body(held: Sequence[HeldReport], *, run_url: str) -> str:
     if unread := [r for r in held if r.unread]:
         lines += [
             "",
-            "Some cells are flagged `text_unread`: the PDF text layer found "
-            "their rows but could not split them into columns. When most of a "
-            "table is flagged this way, the report's layout has probably "
-            "changed and the parser needs fixing. Fix the parser first: once "
-            "the fix is merged, the next run reads the report again and may "
-            "release it without anyone typing values.",
+            "Some rows are flagged `text_unread`: the PDF text layer found them "
+            "but could not split their values into columns. One or two such rows "
+            "usually mean the PDF prints a cell oddly, so type their values as "
+            "for any other flag. Many rows of one table mean the report's layout "
+            "has changed and the parser needs fixing: fix it first, since the "
+            "next run after the fix is merged reads the report again and may "
+            "release it without anyone typing values. Older review files may "
+            "label these cells `text_mismatch`.",
             "",
             *(
-                f"- {r.report_date}: {r.unread} of {r.cells} cells `text_unread`"
+                f"- {r.report_date}: {r.unread} "
+                f"{'row' if r.unread == 1 else 'rows'} `text_unread`"
                 for r in unread
             ),
         ]

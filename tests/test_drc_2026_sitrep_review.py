@@ -451,7 +451,7 @@ def test_issue_body() -> None:
     assert "Do not write `Closes`" in body
     assert "aliases" in body
     assert "https://github.com/o/r/actions/runs/1" in body
-    assert f"- {DATE}: 6 of 8 cells `text_unread`" in body
+    assert f"- {DATE}: 6 rows `text_unread`" in body
     assert "- 2026-10-15:" not in body
     no_unread = issue_body(held[1:], run_url="https://github.com/o/r/actions/runs/1")
     assert "text_unread" not in no_unread
@@ -912,3 +912,26 @@ def test_check_fails_a_change_that_unreleases_a_report(
         in errors
     )
     assert any(e.startswith("Release would fail: Dates would drop out") for e in errors)
+
+
+def test_release_counts_unread_rows(
+    tmp_path: Path, check_pr: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held report's `unread` counts rows with a `text_unread` cell."""
+    repo, _ = make_repo(tmp_path, TRUTH, TRUTH, status="released")
+    unread = {
+        k: t._replace(cells=None) if k in (A, B) else t for k, t in text_layer().items()
+    }
+    monkeypatch.setattr(ex, "read_rows", lambda words, gazetteer: unread)
+
+    result = ex.release(
+        ex.read_manifest(repo=repo),
+        ex.read_ledger(repo=repo),
+        gazetteer=load_gazetteer(repo / GAZETTEER_PATH.relative_to(ROOT)),
+        now="2026-10-20T12:00:00+00:00",
+        repo=repo,
+    )
+
+    (held,) = result.held.values()
+    assert held.unread == 2
+    assert held.cells == 2 * len(FIELDS["zones"])

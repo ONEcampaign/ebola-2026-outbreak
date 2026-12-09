@@ -873,11 +873,7 @@ def release(
             review_path=_relative(path),
             pdf_url=upload.source_url,
             unread=len(
-                {
-                    (f.key, f.field)
-                    for f in verdict.open_flags
-                    if f.reason == "text_unread"
-                }
+                {f.key for f in verdict.open_flags if f.reason == "text_unread"}
             ),
         )
         rows = review_rows(
