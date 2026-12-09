@@ -158,7 +158,8 @@ class ReviewRow(TypedDict):
 class HeldReport(NamedTuple):
     """A report held for review, as listed in the run's issue.
 
-    `review_path` is relative to the repository root.
+    `review_path` is relative to the repository root. `unread` counts the
+    open cells flagged `text_unread`.
     """
 
     report_date: str
@@ -166,6 +167,7 @@ class HeldReport(NamedTuple):
     cells: int
     review_path: str
     pdf_url: str
+    unread: int
 
 
 # Review files
@@ -570,6 +572,21 @@ def issue_body(held: Sequence[HeldReport], *, run_url: str) -> str:
         f"| {r.report_date} | {r.cells} | `{r.review_path}` | [PDF]({r.pdf_url}) |"
         for r in held
     ]
+    if unread := [r for r in held if r.unread]:
+        lines += [
+            "",
+            "Some cells are flagged `text_unread`: the PDF text layer found "
+            "their rows but could not split them into columns. When most of a "
+            "table is flagged this way, the report's layout has probably "
+            "changed and the parser needs fixing. Fix the parser first: once "
+            "the fix is merged, the next run reads the report again and may "
+            "release it without anyone typing values.",
+            "",
+            *(
+                f"- {r.report_date}: {r.unread} of {r.cells} cells `text_unread`"
+                for r in unread
+            ),
+        ]
     lines += [
         "",
         "To review a report:",
