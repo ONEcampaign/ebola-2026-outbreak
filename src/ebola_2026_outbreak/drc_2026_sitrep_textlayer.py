@@ -29,7 +29,8 @@ Method, on the pdfplumber words of the PDF and their x extents:
   located.
 - The header runs from as far above "Létalité" as the first row is below
   it, less any line holding a table title word ("Tableau", "Répartition"),
-  with words the extractor split into glyph runs joined again. One
+  with words the extractor split into glyph runs joined again, and a word
+  hyphenated at a line end ("tou-" / "chées") joined to its rest. One
   header word marks each column ("(n)" twice, "Nouv.", "(Swab+)",
   "intra-CTE", "Total" in the zone table; "Nouveaux", "Cas", "Décès",
   "historiquement" or else "touchées", "actuellement" in the province
@@ -397,7 +398,7 @@ def _header(words: list[Word], table: Table) -> list[Word]:
     above the anchor as the first row is below it. A table title set close
     above the header falls in that span, so a line holding a title word
     (`TITLE_KEYS`) is left out. Words the extractor split with no gap ("No"
-    "uv.") are joined.
+    "uv.") are joined, and so are hyphenated words (`_dehyphenated`).
     """
     anchor, first = table.anchor, table.rows[0]
     if first.page != anchor.page:
@@ -424,7 +425,42 @@ def _header(words: list[Word], table: Table) -> list[Word]:
             joined.append(w)
         else:
             joined[i] = joined[i]._replace(x1=w.x1, text=joined[i].text + w.text)
-    return joined
+    return _dehyphenated(joined)
+
+
+def _dehyphenated(header: list[Word]) -> list[Word]:
+    """Header words, left to right, with each word hyphenated at a line end
+    joined to its rest on the next line ("tou-" "chées" reads "touchées").
+
+    The rest is the leftmost word of the next line, within `WRAP` points
+    below, under the hyphenated word's phrase. A centred header can start
+    that line left of the hyphenated word, so the phrase, not the word,
+    bounds it. The joined word keeps the hyphenated word's place and extent.
+    """
+    rests: dict[Word, Word] = {}
+    for w in header:
+        if len(w.text) < 2 or w.text[-1] != "-" or not w.text[-2].isalpha():
+            continue
+        lo, hi = _phrase(w, header)
+        below = [
+            o
+            for o in header
+            if TOL < o.top - w.top <= WRAP
+            and o.x0 < hi
+            and lo < o.x1
+            and o not in rests.values()
+        ]
+        if below:
+            top = min(o.top for o in below)
+            rests[w] = min(
+                (o for o in below if abs(o.top - top) <= TOL), key=lambda o: o.x0
+            )
+    used = set(rests.values())
+    return [
+        w._replace(text=w.text[:-1] + rests[w].text) if w in rests else w
+        for w in header
+        if w not in used
+    ]
 
 
 def _one(words: Iterable[Word]) -> Word | None:
