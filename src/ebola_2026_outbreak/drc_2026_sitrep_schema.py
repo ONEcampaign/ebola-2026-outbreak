@@ -272,7 +272,10 @@ class TextRow(NamedTuple):
     field, with None for a blank cell: {"cum_confirmed": "12", ...,
     "cte_deaths": None}. A province's "28/36" cell gives "28" to `zs_affected`
     and "36" to `zs_total`. `cells` is None when the row was not located or
-    its values could not be placed in columns.
+    its values could not be placed in columns; otherwise its fields run in
+    the order the page prints their columns. `top` is the label's distance
+    from the top of its page, in points, None when the row was not located,
+    so rows sort by (`page`, `top`) in printed order.
     """
 
     key: RowKey
@@ -280,6 +283,7 @@ class TextRow(NamedTuple):
     located: bool
     page: int | None
     cells: dict[str, str | None] | None
+    top: float | None = None
 
 
 class Extraction(NamedTuple):

@@ -42,12 +42,13 @@ import csv
 import io
 import json
 import logging
+import math
 import os
 import re
 import subprocess
 import tempfile
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
@@ -90,6 +91,14 @@ COLUMNS = (
 # The columns that name a row ("section / province / zone / field") in an
 # identity tuple, which is COLUMNS without the trailing `reviewed_value`.
 IDENTITY_LABEL_COLUMNS = slice(COLUMNS.index("section"), COLUMNS.index("field") + 1)
+# Table each section prints in, in report order; the zone table holds three.
+TABLES: dict[Section, int] = {
+    "kpis": 0,
+    "provinces": 1,
+    "zone_subtotals": 2,
+    "zones": 2,
+    "zone_total": 2,
+}
 # Leading characters of a PDF's SHA-256 in its review file name.
 SHA_PREFIX_LEN = 8
 # Arguments `git` puts before the caller's own: `git -C <repo>`.
@@ -184,11 +193,11 @@ def review_rows(
     pdf_url: str,
     text_rows: dict[RowKey, TextRow],
 ) -> list[ReviewRow]:
-    """One review row per flagged cell, in table order.
+    """One review row per flagged cell, in the order the report prints them.
 
     A cell flagged twice gets one row, with the first flag's reason. A flag
     with no page takes its row's page from the text layer, and the PDF link
-    opens at that page.
+    opens at that page. Rows sort as `_report_order` says.
 
     Args:
         flags: From `reconcile` and `check_sums`.
@@ -221,18 +230,69 @@ def review_rows(
             "reviewed_value": "",
         }
 
-    def order(cell: tuple[RowKey, str]) -> tuple[int, str, str, int]:
-        """Sort key placing a cell in section, province, zone and field order."""
+    return [cells[c] for c in sorted(cells, key=_report_order(text_rows))]
+
+
+type OrderKey = tuple[int, float, float, int, str, int]
+
+
+def _report_order(
+    text_rows: dict[RowKey, TextRow],
+) -> Callable[[tuple[RowKey, str]], OrderKey]:
+    """Sort key placing a (row, field) cell where the report prints it.
+
+    Tables run in `TABLES` order: the headline indicators, the province
+    summary, then the zone table, whose subtotal, zone and Total rows
+    interleave as printed. Within a table a located row sorts by its
+    (page, top) position. A row the text layer did not locate follows the
+    last located row of its province in that table, by zone name; one whose
+    province has none sorts before a located zone-table Total row, or last.
+    A whole-section placeholder comes first in its table and an unlocated
+    zone-table Total row last. Fields run in the order the row's printed
+    columns give, else in `FIELDS` order, after the row's placeholder.
+    """
+    printed = {
+        key: (text.page, text.top)
+        for key, text in text_rows.items()
+        if text.located and text.page is not None and text.top is not None
+    }
+    total = printed.get(RowKey("zone_total", "", ""))
+
+    def position(key: RowKey) -> tuple[float, float, int, str]:
+        """Where the row sits within its table."""
+        if key in printed:
+            return (*printed[key], 0, "")
+        if key.section == "zone_total":
+            return (math.inf, math.inf, 2, "")
+        if not key.province:
+            return (-math.inf, -math.inf, 0, "")
+        same = [
+            pos
+            for k, pos in printed.items()
+            if TABLES[k.section] == TABLES[key.section] and k.province == key.province
+        ]
+        if same:
+            return (*max(same), 1, key.zone)
+        if total is not None and TABLES[key.section] == TABLES["zone_total"]:
+            return (*total, -1, f"{key.province} {key.zone}")
+        return (math.inf, math.inf, 1, f"{key.province} {key.zone}")
+
+    def order(cell: tuple[RowKey, str]) -> OrderKey:
+        """Sort key for one cell."""
         key, field = cell
-        fields = FIELDS[key.section]
+        text = text_rows.get(key)
+        fields = (
+            list(text.cells)
+            if text is not None and text.cells is not None
+            else list(FIELDS[key.section])
+        )
         return (
-            SECTIONS.index(key.section),
-            key.province,
-            key.zone,
+            TABLES[key.section],
+            *position(key),
             fields.index(field) if field in fields else -1,
         )
 
-    return [cells[c] for c in sorted(cells, key=order)]
+    return order
 
 
 def review_csv(rows: Iterable[ReviewRow]) -> str:
