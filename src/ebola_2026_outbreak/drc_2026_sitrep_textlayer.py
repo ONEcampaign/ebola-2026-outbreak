@@ -751,7 +751,7 @@ def read_rows(source: Path, gazetteer: Gazetteer) -> dict[RowKey, TextRow]:
             logger.warning("Row %s printed %d times; not located", key, len(hits))
         if len(hits) == 1:
             row, cells = hits[0]
-            out[key] = TextRow(key, row.band, True, row.page, cells)
+            out[key] = TextRow(key, row.band, True, row.page, cells, row.top)
         else:
             out[key] = TextRow(key, None, False, None, None)
     return out

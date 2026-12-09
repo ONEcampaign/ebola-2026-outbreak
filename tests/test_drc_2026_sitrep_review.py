@@ -46,6 +46,7 @@ from ebola_2026_outbreak.drc_2026_sitrep_schema import (
     write_model_result,
     write_words,
 )
+from ebola_2026_outbreak.drc_2026_sitrep_textlayer import read_rows
 from ebola_2026_outbreak.drc_2026_sitrep_validate import check_sums, reconcile
 from ebola_2026_outbreak.drc_2026_sitreps_download import (
     MANIFEST_PATH,
@@ -221,6 +222,88 @@ def test_review_rows_round_trip(tmp_path: Path) -> None:
     assert rows[3]["reason"] == "text_mismatch"
     assert all(r["reviewed_value"] == "" for r in rows)
     assert read_review(write_review(tmp_path / "r.csv", rows)) == rows
+
+
+WORDS = Path(__file__).parent / "fixtures" / "sitrep_words"
+
+
+def test_review_rows_follow_the_printed_report() -> None:
+    """SitRep 96 prints provinces by caseload, each zone-table subtotal above
+    its zones, and "Nouveaux cas" as the province summary's last column."""
+    text_rows = read_rows(WORDS / "SitRep_096.json", load_gazetteer())
+    located = [k for k, t in text_rows.items() if t.located and t.cells]
+    flags = [
+        Flag(k, f, "text_mismatch")
+        for k in reversed(located)
+        for f in FIELDS[k.section]
+    ]
+
+    rows = review_rows(
+        flags, report_date=DATE, sha256=SHA, pdf_url=PDF, text_rows=text_rows
+    )
+
+    keys = list(dict.fromkeys((r["section"], r["province"], r["zone"]) for r in rows))
+    provinces = [p for s, p, _ in keys if s == "provinces"]
+    assert provinces[:6] == [
+        "Ituri", "Nord-Kivu", "Haut-Uélé", "Tshopo", "Sud-Kivu", "Bas-Uélé"
+    ]  # fmt: skip
+    zone_table = [k for k in keys if k[0] != "provinces"]
+    assert zone_table[:3] == [
+        ("zone_subtotals", "Ituri", ""),
+        ("zones", "Ituri", "Adja"),
+        ("zones", "Ituri", "Aru"),
+    ]
+    assert zone_table[-1] == ("zone_total", "", "")
+    ituri = [r["field"] for r in rows if r["section"] == "provinces"][:6]
+    assert ituri == [
+        "cum_confirmed", "cum_deaths", "cfr_pct", "zs_affected", "zs_total",
+        "new_confirmed",
+    ]  # fmt: skip
+
+
+def test_review_rows_place_unlocated_rows_by_province() -> None:
+    """An unlocated zone follows its province's last printed row, a zone of
+    an unprinted province precedes the Total row, and a section placeholder
+    leads its table."""
+    nord_kivu = RowKey("zone_subtotals", "Nord-Kivu", "")
+    new_zone = RowKey("zones", "Ituri", "Zzz")
+    stray = RowKey("zones", "Tshopo", "Yyy")
+    at = {ITURI: 100.0, A: 110.0, nord_kivu: 120.0, TOTAL: 130.0}
+    text_rows = {k: TextRow(k, "", True, 2, None, top) for k, top in at.items()}
+    flags = [
+        Flag(k, "cum_deaths", "text_mismatch")
+        for k in (TOTAL, stray, nord_kivu, new_zone, A, ITURI)
+    ]
+    flags.append(Flag(RowKey("zones", "", ""), None, "section_missing"))
+
+    rows = review_rows(
+        flags, report_date=DATE, sha256=SHA, pdf_url=PDF, text_rows=text_rows
+    )
+
+    assert [(r["province"], r["zone"]) for r in rows] == [
+        ("", ""),
+        ("Ituri", ""),
+        ("Ituri", "A"),
+        ("Ituri", "Zzz"),
+        ("Nord-Kivu", ""),
+        ("Tshopo", "Yyy"),
+        ("", ""),
+    ]
+
+
+def test_review_rows_put_unprinted_fields_after_printed_ones() -> None:
+    """A field the row's placed cells lack follows the printed columns."""
+    cells = {"cum_deaths": "4", "cum_confirmed": "10"}
+    text_rows = {A: TextRow(A, "", True, 2, cells, 100.0)}
+    flags = [
+        Flag(A, f, "text_mismatch") for f in ("cfr_pct", "cum_confirmed", "cum_deaths")
+    ]
+
+    rows = review_rows(
+        flags, report_date=DATE, sha256=SHA, pdf_url=PDF, text_rows=text_rows
+    )
+
+    assert [r["field"] for r in rows] == ["cum_deaths", "cum_confirmed", "cfr_pct"]
 
 
 @pytest.mark.parametrize(
