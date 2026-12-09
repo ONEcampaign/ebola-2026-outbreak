@@ -82,6 +82,7 @@ type Extractor = Literal["gemini", "mistral"]
 type FlagReason = Literal[
     "models_disagree",
     "text_mismatch",
+    "text_unread",
     "row_not_located",
     "unknown_name",
     "wrong_province",

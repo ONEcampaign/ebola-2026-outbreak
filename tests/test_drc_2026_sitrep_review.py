@@ -119,10 +119,15 @@ def match(text: TextRow, values: Values, section: Section) -> bool:
     return text.printed == json.dumps(dict(values), sort_keys=True)
 
 
+def placed(values: Values) -> dict[str, str | None]:
+    """Cells placed in columns, so `match` decides; the stub ignores them."""
+    return {f: None if v is None else str(v) for f, v in values.items()}
+
+
 def text_layer() -> dict[RowKey, TextRow]:
     """A text layer that prints every non-KPI row of the truth."""
     return {
-        key: TextRow(key, json.dumps(values, sort_keys=True), True, 3, None)
+        key: TextRow(key, json.dumps(values, sort_keys=True), True, 3, placed(values))
         for key, values in TRUTH.items()
         if key.section != "kpis"
     }
@@ -430,8 +435,12 @@ def test_apply_rejects_a_cell_reviewed_twice_differently(gazetteer) -> None:
 
 def test_issue_body() -> None:
     held = [
-        HeldReport(DATE, SHA, 8, "data/review/drc_2026/2026-10-14_abababab.csv", PDF),
-        HeldReport("2026-10-15", "cd" * 32, 1, "data/review/x.csv", "https://x/2.pdf"),
+        HeldReport(
+            DATE, SHA, 8, "data/review/drc_2026/2026-10-14_abababab.csv", PDF, 6
+        ),
+        HeldReport(
+            "2026-10-15", "cd" * 32, 1, "data/review/x.csv", "https://x/2.pdf", 0
+        ),
     ]
     body = issue_body(held, run_url="https://github.com/o/r/actions/runs/1")
 
@@ -442,6 +451,10 @@ def test_issue_body() -> None:
     assert "Do not write `Closes`" in body
     assert "aliases" in body
     assert "https://github.com/o/r/actions/runs/1" in body
+    assert f"- {DATE}: 6 rows `text_unread`" in body
+    assert "- 2026-10-15:" not in body
+    no_unread = issue_body(held[1:], run_url="https://github.com/o/r/actions/runs/1")
+    assert "text_unread" not in no_unread
 
 
 @pytest.fixture
@@ -899,3 +912,26 @@ def test_check_fails_a_change_that_unreleases_a_report(
         in errors
     )
     assert any(e.startswith("Release would fail: Dates would drop out") for e in errors)
+
+
+def test_release_counts_unread_rows(
+    tmp_path: Path, check_pr: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held report's `unread` counts rows with a `text_unread` cell."""
+    repo, _ = make_repo(tmp_path, TRUTH, TRUTH, status="released")
+    unread = {
+        k: t._replace(cells=None) if k in (A, B) else t for k, t in text_layer().items()
+    }
+    monkeypatch.setattr(ex, "read_rows", lambda words, gazetteer: unread)
+
+    result = ex.release(
+        ex.read_manifest(repo=repo),
+        ex.read_ledger(repo=repo),
+        gazetteer=load_gazetteer(repo / GAZETTEER_PATH.relative_to(ROOT)),
+        now="2026-10-20T12:00:00+00:00",
+        repo=repo,
+    )
+
+    (held,) = result.held.values()
+    assert held.unread == 2
+    assert held.cells == 2 * len(FIELDS["zones"])

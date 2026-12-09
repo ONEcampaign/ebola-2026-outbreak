@@ -232,7 +232,8 @@ def test_unplaced_values_hold_the_row(
 # "provinces" on the label's line, a column gap away from "Total". 099: the
 # table title ("Répartition des cas et décès confirmés par province
 # touchée") sits inside the header span, and its "décès" repeated the deaths
-# column's header word; "Nouveaux cas" is the last column.
+# column's header word; "Nouveaux cas" is the last column. 206: the header
+# hyphenates "con-" / "firmés(24h)" and "tou-" / "chées" across two lines.
 #
 # Two other uploads hold one row each for what the PDF prints: SitRep 116's
 # Buta CFR is "1", and SitRep 137's Ituri "ZS actuellement" is "25.36".
@@ -250,6 +251,7 @@ PROVINCE_TABLES = FIXTURES / "province_tables"
         ("128", (58, 7672, 3699, 63), set()),
         ("142", (102, 8544, 4114, 64), set()),
         ("152", (68, 9212, 4441, 65), set()),
+        ("206", (82, 12840, 6384, 69), set()),
     ],
 )
 def test_province_table_layouts(

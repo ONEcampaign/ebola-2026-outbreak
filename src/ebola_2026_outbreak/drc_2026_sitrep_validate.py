@@ -10,8 +10,12 @@ or filed under the wrong province, and a row both models read the same way
 but the text contradicts all have every field flagged. A row the models
 disagree on and the text cannot settle has the fields the models dispute
 flagged `models_disagree`, and, when neither model matches the text, the rest
-flagged `text_mismatch`. The headline indicators have no text-layer row, so each is
-accepted only when both models give the same value.
+flagged `text_mismatch`. A located row whose values the text layer could not
+place in columns (`TextRow.cells` is None) confirms nothing: the fields the
+models dispute are flagged `models_disagree` and the rest `text_unread`, so a
+reviewer can tell a parser failure from a misread. The headline indicators
+have no text-layer row, so each is accepted only when both models give the
+same value.
 
 A zone row that one model alone names, under a name the gazetteer lacks or
 gives only to a zone COD-AB lists and no sitrep has yet shown
@@ -233,6 +237,8 @@ def _reconcile_row(
     layer did not locate is held whole: as `unknown_name` when it is keyed on
     a zone no sitrep has yet shown (`new_zone`), so a reviewer can dismiss a
     misread that spells a real zone as `absent`, else as `row_not_located`.
+    A located row whose cells were not placed holds its agreed fields as
+    `text_unread`.
     """
     fields = FIELDS[key.section]
     if gemini is None or mistral is None:
@@ -248,6 +254,11 @@ def _reconcile_row(
         return {}, dict.fromkeys(
             fields, "unknown_name" if new_zone else "row_not_located"
         )
+
+    if text.cells is None:
+        return {}, {
+            f: "models_disagree" if f in disputed else "text_unread" for f in fields
+        }
 
     matching = [
         values

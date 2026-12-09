@@ -120,10 +120,15 @@ def no_labels(names: Set[str]) -> set[str]:
     return set()
 
 
+def placed(values: Values) -> dict[str, str | None]:
+    """Cells placed in columns, so `match` decides; the stub ignores them."""
+    return {f: None if v is None else str(v) for f, v in values.items()}
+
+
 def text_layer(rows: dict[RowKey, Values]) -> dict[RowKey, TextRow]:
     """A text layer that prints every non-KPI row."""
     return {
-        key: TextRow(key, printed(values, key.section), True, 2, None)
+        key: TextRow(key, printed(values, key.section), True, 2, placed(values))
         for key, values in rows.items()
         if key.section != "kpis"
     }
@@ -244,6 +249,35 @@ def test_row_not_located_holds_the_row() -> None:
     assert reasons(result.flags) == {
         (k, f): "row_not_located" for k in (A, B) for f in ALL
     }
+
+
+@pytest.mark.parametrize(
+    ("mistral", "flagged"),
+    [
+        pytest.param({}, dict.fromkeys(ALL, "text_unread"), id="agree"),
+        pytest.param(
+            WRONG,
+            {
+                f: "models_disagree" if f == "cum_confirmed" else "text_unread"
+                for f in ALL
+            },
+            id="disagree",
+        ),
+    ],
+)
+def test_unplaced_cells_hold_the_row_as_text_unread(
+    mistral: dict[str, int], flagged: dict[str, str]
+) -> None:
+    """A located row whose cells were not placed confirms nothing, even
+    when its printed text would match, and is not arbitrated."""
+    truth = report()
+    text_rows = text_layer(truth)
+    text_rows[A] = text_rows[A]._replace(cells=None)
+
+    result = run(truth, changed(truth, A, **mistral), text_rows)
+
+    assert result.accepted[A] == {}
+    assert reasons(result.flags) == {(A, f): r for f, r in flagged.items()}
 
 
 def test_row_from_one_model_is_arbitrated_by_the_text() -> None:
