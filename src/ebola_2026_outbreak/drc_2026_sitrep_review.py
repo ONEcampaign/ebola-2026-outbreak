@@ -249,7 +249,8 @@ def _report_order(
     province has none sorts before a located zone-table Total row, or last.
     A whole-section placeholder comes first in its table and an unlocated
     zone-table Total row last. Fields run in the order the row's printed
-    columns give, else in `FIELDS` order, after the row's placeholder.
+    columns give, then any others in `FIELDS` order, after the row's
+    placeholder.
     """
     printed = {
         key: (text.page, text.top)
@@ -281,11 +282,8 @@ def _report_order(
         """Sort key for one cell."""
         key, field = cell
         text = text_rows.get(key)
-        fields = (
-            list(text.cells)
-            if text is not None and text.cells is not None
-            else list(FIELDS[key.section])
-        )
+        columns = list(text.cells) if text is not None and text.cells else []
+        fields = [*columns, *(f for f in FIELDS[key.section] if f not in columns)]
         return (
             TABLES[key.section],
             *position(key),

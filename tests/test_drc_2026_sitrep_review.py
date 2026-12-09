@@ -967,3 +967,18 @@ def test_check_fails_a_change_that_unreleases_a_report(
         in errors
     )
     assert any(e.startswith("Release would fail: Dates would drop out") for e in errors)
+
+
+def test_review_rows_put_unprinted_fields_after_printed_ones() -> None:
+    """A field the row's placed cells lack follows the printed columns."""
+    cells = {"cum_deaths": "4", "cum_confirmed": "10"}
+    text_rows = {A: TextRow(A, "", True, 2, cells, 100.0)}
+    flags = [
+        Flag(A, f, "text_mismatch") for f in ("cfr_pct", "cum_confirmed", "cum_deaths")
+    ]
+
+    rows = review_rows(
+        flags, report_date=DATE, sha256=SHA, pdf_url=PDF, text_rows=text_rows
+    )
+
+    assert [r["field"] for r in rows] == ["cum_deaths", "cum_confirmed", "cfr_pct"]
