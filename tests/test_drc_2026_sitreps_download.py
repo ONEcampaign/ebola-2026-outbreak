@@ -561,10 +561,59 @@ def test_list_wordpress_retries_a_page_without_paging_header(
     assert dlm.list_wordpress("https://insp.cd/x?a=1") == [{"id": 1}, {"id": 2}]
 
 
-def test_list_wordpress_raises_when_paging_header_never_arrives(
+# The HTML spells outlast short retries, so the waits must span minutes.
+MIN_LISTING_WAIT_S = 180
+
+
+def test_list_wordpress_waits_out_a_long_html_spell(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(dlm, "get", lambda url: wp_response([], None))
+    """The last attempt still counts, after every configured wait."""
+    responses = iter(
+        [wp_response([], None)] * len(dlm.LISTING_RETRY_WAITS_S)
+        + [wp_response([{"id": 1}], 1)]
+    )
+    waits: list[float] = []
+    monkeypatch.setattr(dlm, "get", lambda url: next(responses))
+    monkeypatch.setattr(dlm.time, "sleep", waits.append)
+    assert dlm.list_wordpress("https://insp.cd/x?a=1") == [{"id": 1}]
+    assert waits == list(dlm.LISTING_RETRY_WAITS_S)
+    assert sum(waits) >= MIN_LISTING_WAIT_S
+
+
+def test_list_wordpress_reports_the_page_when_paging_header_never_arrives(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warnings and the error carry the headers and text of the HTML page."""
+    script = "x" * dlm.BODY_EXCERPT_CHARS
+    page = httpx.Response(
+        200,
+        html=f"<html>\n<script>{script}</script><title>Just a\n moment</title>END",
+        headers={
+            "server": "cloudflare",
+            "cf-mitigated": "challenge",
+            "cf-ray": "abc-MAD",
+        },
+    )
+    monkeypatch.setattr(dlm, "get", lambda url: page)
     monkeypatch.setattr(dlm.time, "sleep", lambda _: None)
-    with pytest.raises(ValueError, match="X-WP-TotalPages"):
+    with pytest.raises(ValueError, match="X-WP-TotalPages") as error:
         dlm.list_wordpress("https://insp.cd/x?a=1")
+    assert len(caplog.records) == len(dlm.LISTING_RETRY_WAITS_S)
+    for text in (caplog.records[0].getMessage(), str(error.value)):
+        assert "server='cloudflare'" in text
+        assert "cf-mitigated='challenge'" in text
+        assert "cf-ray='abc-MAD'" in text
+        assert "title='Just a moment'" in text
+        assert "body='<html> <script>xxx" in text
+        assert "END" not in text
+
+
+def test_describe_response_survives_a_wrong_charset() -> None:
+    """A page whose declared charset cannot decode it is still described."""
+    page = httpx.Response(
+        200,
+        content=b"<title>Attention</title>!",
+        headers={"content-type": "text/html; charset=utf-16"},
+    )
+    assert "title='Attention'" in dlm.describe_response(page)
