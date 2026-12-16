@@ -46,7 +46,7 @@ import httpx
 import pdfplumber
 import polars as pl
 
-from ebola_2026_outbreak.fetch import BACKOFF_BASE_S, MAX_ATTEMPTS, get
+from ebola_2026_outbreak.fetch import get
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,17 @@ HTTP_NOT_FOUND = 404
 INSP_FILE_MARKERS = ("MVEBDB", "MVE_RDC", "MVE-ITURI")
 PDF_MIME = "application/pdf"
 WP_TOTAL_PAGES = "X-WP-TotalPages"
+# Waits between attempts at a listing page that came back without paging
+# headers. The HTML pages INSP sends instead outlast a few seconds, so the five
+# attempts span almost four minutes.
+LISTING_RETRY_WAITS_S = (10, 30, 60, 120)
+# Headers that identify who answered. Cloudflare sets `cf-mitigated: challenge`
+# on a bot challenge, and `cf-ray` is the id INSP needs to find the request.
+DIAGNOSTIC_HEADERS = ("content-type", "server", "cf-mitigated", "cf-ray")
+BODY_EXCERPT_CHARS = 2000
+# Bounds the title search, which slows sharply on long malformed markup.
+TITLE_SEARCH_CHARS = 50_000
+HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 # Listed by MIME type, since a filename search misses renamed uploads.
 MEDIA_QUERY = (
     f"?mime_type={PDF_MIME}&per_page=100&_fields=id,modified,source_url,mime_type,post"
@@ -303,33 +314,49 @@ def list_wordpress(url: str) -> list[dict[str, object]]:
     return items
 
 
+def describe_response(response: httpx.Response) -> str:
+    """Summarise an unexpected response on one line, for logs and errors."""
+    headers = ", ".join(
+        f"{name}={response.headers.get(name)!r}" for name in DIAGNOSTIC_HEADERS
+    )
+    # `response.text` raises on some declared charsets, which would end the retries.
+    decoded = response.content.decode("utf-8", errors="replace")
+    text = " ".join(decoded.split())[:TITLE_SEARCH_CHARS]
+    # Logged apart from the body, since a long inline script can push the title
+    # past the excerpt.
+    match = HTML_TITLE.search(text)
+    title = match.group(1).strip()[:BODY_EXCERPT_CHARS] if match else None
+    body = text[:BODY_EXCERPT_CHARS]
+    return f"status={response.status_code}, {headers}, title={title!r}, body={body!r}"
+
+
 def get_wordpress_page(url: str) -> httpx.Response:
     """GET one WordPress REST page, retrying responses without paging headers.
 
-    INSP's Cloudflare front sometimes answers 200 without `X-WP-TotalPages`,
-    so a missing header is treated as transient.
+    INSP's Cloudflare front sometimes answers 200 with an HTML page and no
+    `X-WP-TotalPages`, so a missing header is treated as transient.
 
     Raises:
         ValueError: If the header is still missing after every attempt.
     """
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        response = get(url)
+    response = get(url)
+    for wait_s in LISTING_RETRY_WAITS_S:
         if WP_TOTAL_PAGES in response.headers:
             return response
-        if attempt < MAX_ATTEMPTS:
-            wait_s = BACKOFF_BASE_S**attempt
-            logger.warning(
-                "%s returned no %s header (content-type %r), retrying in %.0fs",
-                url,
-                WP_TOTAL_PAGES,
-                response.headers.get("content-type"),
-                wait_s,
-            )
-            time.sleep(wait_s)
+        logger.warning(
+            "%s returned no %s header, retrying in %ds (%s)",
+            url,
+            WP_TOTAL_PAGES,
+            wait_s,
+            describe_response(response),
+        )
+        time.sleep(wait_s)
+        response = get(url)
+    if WP_TOTAL_PAGES in response.headers:
+        return response
     raise ValueError(
-        f"{url} returned no {WP_TOTAL_PAGES} header after {MAX_ATTEMPTS} attempts "
-        f"(content-type {response.headers.get('content-type')!r}, "
-        f"body starts {response.text[:200]!r})"
+        f"{url} returned no {WP_TOTAL_PAGES} header after "
+        f"{len(LISTING_RETRY_WAITS_S) + 1} attempts ({describe_response(response)})"
     )
 
 
