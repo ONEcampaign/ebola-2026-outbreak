@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -617,3 +617,55 @@ def test_describe_response_survives_a_wrong_charset() -> None:
         headers={"content-type": "text/html; charset=utf-16"},
     )
     assert "title='Attention'" in dlm.describe_response(page)
+
+
+def write_manifest(path: Path, publish_date: date) -> Path:
+    """Write a one-row manifest whose newest publish date is `publish_date`."""
+    row = dict.fromkeys(MANIFEST_SCHEMA.names()) | {
+        "publish_date": publish_date,
+    }
+    pl.DataFrame([row], schema=MANIFEST_SCHEMA).write_csv(path)
+    return path
+
+
+@pytest.mark.parametrize("command", [[], ["check"]])
+def test_main_skips_a_blocked_run_with_a_warning(
+    command: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A bot check on a fresh manifest is a warning, and the run passes."""
+    manifest = write_manifest(tmp_path / "manifest.csv", datetime.now(UTC).date())
+    monkeypatch.setattr(dlm, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(dlm, "get", lambda url: wp_response([], None))
+    monkeypatch.setattr(dlm.time, "sleep", lambda _: None)
+    assert dlm.main(command) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("::warning::INSP did not serve its listing")
+    assert "X-WP-TotalPages" in out
+
+
+def test_handle_unavailable_fails_once_the_newest_sitrep_is_stale(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    today = date(2026, 12, 21)
+    error = dlm.ListingUnavailableError("blocked")
+    on_limit = write_manifest(tmp_path / "a.csv", today - dlm.STALE_AFTER)
+    assert dlm.handle_unavailable(error, manifest_path=on_limit, today=today) == 0
+    stale = write_manifest(
+        tmp_path / "b.csv", today - dlm.STALE_AFTER - timedelta(days=1)
+    )
+    assert dlm.handle_unavailable(error, manifest_path=stale, today=today) == 1
+    assert capsys.readouterr().out.splitlines()[-1].startswith("::error::")
+
+
+def test_handle_unavailable_rejects_a_manifest_without_dates(tmp_path: Path) -> None:
+    empty = tmp_path / "manifest.csv"
+    pl.DataFrame(schema=MANIFEST_SCHEMA).write_csv(empty)
+    with pytest.raises(ValueError, match="no publish dates"):
+        dlm.handle_unavailable(
+            dlm.ListingUnavailableError("blocked"),
+            manifest_path=empty,
+            today=date(2026, 12, 21),
+        )

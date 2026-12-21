@@ -107,6 +107,11 @@ WP_TOTAL_PAGES = "X-WP-TotalPages"
 # headers. The HTML pages INSP sends instead outlast a few seconds, so the five
 # attempts span almost four minutes.
 LISTING_RETRY_WAITS_S = (10, 30, 60, 120)
+# INSP's host serves a bot check ("One moment, please...") for hours at a time,
+# and runs every 2 hours, so a blocked run is skipped. Sitreps are published at
+# most 3 days apart, so a newest publish date older than this means the block
+# is hiding sitreps and the run fails.
+STALE_AFTER = timedelta(days=4)
 # Headers that identify who answered. Cloudflare sets `cf-mitigated: challenge`
 # on a bot challenge, and `cf-ray` is the id INSP needs to find the request.
 DIAGNOSTIC_HEADERS = ("content-type", "server", "cf-mitigated", "cf-ray")
@@ -162,6 +167,10 @@ MANIFEST_SCHEMA = pl.Schema(
         "source_url": pl.String,
     }
 )
+
+
+class ListingUnavailableError(ValueError):
+    """INSP answered a listing page without its paging header on every attempt."""
 
 
 class MediaItem(TypedDict):
@@ -337,7 +346,8 @@ def get_wordpress_page(url: str) -> httpx.Response:
     `X-WP-TotalPages`, so a missing header is treated as transient.
 
     Raises:
-        ValueError: If the header is still missing after every attempt.
+        ListingUnavailableError: If the header is still missing after every
+            attempt.
     """
     response = get(url)
     for wait_s in LISTING_RETRY_WAITS_S:
@@ -354,7 +364,7 @@ def get_wordpress_page(url: str) -> httpx.Response:
         response = get(url)
     if WP_TOTAL_PAGES in response.headers:
         return response
-    raise ValueError(
+    raise ListingUnavailableError(
         f"{url} returned no {WP_TOTAL_PAGES} header after "
         f"{len(LISTING_RETRY_WAITS_S) + 1} attempts ({describe_response(response)})"
     )
@@ -752,8 +762,35 @@ def download_all() -> None:
     )
 
 
+def handle_unavailable(
+    error: ListingUnavailableError, *, manifest_path: Path, today: date
+) -> int:
+    """Skip a run INSP blocked, unless the newest sitrep is stale.
+
+    Prints a GitHub Actions warning, or an error once the manifest's newest
+    publish date is older than STALE_AFTER.
+
+    Returns:
+        0 to skip the run, 1 when the block has lasted long enough to matter.
+    """
+    newest = pl.read_csv(manifest_path, schema=MANIFEST_SCHEMA)["publish_date"].max()
+    if not isinstance(newest, date):
+        raise ValueError(f"{manifest_path.name} has no publish dates") from error
+    stale = today - newest > STALE_AFTER
+    level = "error" if stale else "warning"
+    print(
+        f"::{level}::INSP did not serve its listing, so this run was skipped. "
+        f"The newest sitrep was published {newest}. {error}",
+        flush=True,
+    )
+    return 1 if stale else 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run the command line; return 1 when the check finds a missing sitrep."""
+    """Run the command line; return 1 when the check finds a missing sitrep.
+
+    A run INSP blocks returns 0 unless the newest sitrep is stale.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "command",
@@ -764,9 +801,14 @@ def main(argv: list[str] | None = None) -> int:
         "SitRep post has no PDF in the manifest or a day has no sitrep",
     )
     args = parser.parse_args(argv)
-    if args.command == "check":
-        return check_complete()
-    download_all()
+    try:
+        if args.command == "check":
+            return check_complete()
+        download_all()
+    except ListingUnavailableError as error:
+        return handle_unavailable(
+            error, manifest_path=MANIFEST_PATH, today=datetime.now(UTC).date()
+        )
     return 0
 
 
