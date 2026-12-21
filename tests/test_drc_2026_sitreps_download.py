@@ -660,6 +660,14 @@ def test_handle_unavailable_fails_once_the_newest_sitrep_is_stale(
     assert capsys.readouterr().out.splitlines()[-1].startswith("::error::")
 
 
+def test_handle_unavailable_fails_on_a_future_publish_date(tmp_path: Path) -> None:
+    """A misprinted future date must not keep a long block from failing."""
+    today = date(2026, 12, 21)
+    future = write_manifest(tmp_path / "manifest.csv", date(2027, 12, 20))
+    error = dlm.ListingUnavailableError("blocked")
+    assert dlm.handle_unavailable(error, manifest_path=future, today=today) == 1
+
+
 def test_handle_unavailable_rejects_a_manifest_without_dates(tmp_path: Path) -> None:
     empty = tmp_path / "manifest.csv"
     pl.DataFrame(schema=MANIFEST_SCHEMA).write_csv(empty)

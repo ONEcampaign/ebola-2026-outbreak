@@ -217,8 +217,6 @@ def test_known_total_error_warns(
 ) -> None:
     """A listed mismatch keeps the capture; the same indicator off by more fails."""
     html = FIXTURE.read_text().replace(">9 552<", ">9 553<", 1)
-    with pytest.raises(ValueError, match="Confirmed cases"):
-        parse_who_table(html, retrieved_at=RETRIEVED_AT)
     total = (
         parse_who_table(FIXTURE.read_text(), retrieved_at=RETRIEVED_AT)
         .filter(pl.col("indicator") == "Confirmed cases")["value"]
@@ -232,6 +230,9 @@ def test_known_total_error_warns(
     df = parse_who_table(html, retrieved_at=RETRIEVED_AT)
     assert df.height
     assert "listed in KNOWN_TOTAL_ERRORS" in caplog.text
+    revised = FIXTURE.read_text().replace(">9 552<", ">9 554<", 1)
+    with pytest.raises(ValueError, match="Confirmed cases"):
+        parse_who_table(revised, retrieved_at=RETRIEVED_AT)
 
 
 def test_unrelated_image_is_not_reported_as_table() -> None:
