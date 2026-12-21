@@ -657,15 +657,20 @@ def test_handle_unavailable_fails_once_the_newest_sitrep_is_stale(
         tmp_path / "b.csv", today - dlm.STALE_AFTER - timedelta(days=1)
     )
     assert dlm.handle_unavailable(error, manifest_path=stale, today=today) == 1
-    assert capsys.readouterr().out.splitlines()[-1].startswith("::error::")
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("::error::")
+    assert "more than 4 days ago" in last
 
 
-def test_handle_unavailable_fails_on_a_future_publish_date(tmp_path: Path) -> None:
+def test_handle_unavailable_fails_on_a_future_publish_date(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A misprinted future date must not keep a long block from failing."""
     today = date(2026, 12, 21)
     future = write_manifest(tmp_path / "manifest.csv", date(2027, 12, 20))
     error = dlm.ListingUnavailableError("blocked")
     assert dlm.handle_unavailable(error, manifest_path=future, today=today) == 1
+    assert "in the future" in capsys.readouterr().out
 
 
 def test_handle_unavailable_rejects_a_manifest_without_dates(tmp_path: Path) -> None:

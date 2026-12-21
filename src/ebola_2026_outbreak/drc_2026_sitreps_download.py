@@ -771,21 +771,27 @@ def handle_unavailable(
     publish date is older than STALE_AFTER or later than today.
 
     Returns:
-        0 to skip the run, 1 when the block has lasted long enough to matter.
+        0 to skip the run, 1 when the newest sitrep is stale or dated in the
+        future.
     """
     newest = pl.read_csv(manifest_path, schema=MANIFEST_SCHEMA)["publish_date"].max()
     if not isinstance(newest, date):
         raise ValueError(f"{manifest_path.name} has no publish dates") from error
     # The date is printed in the PDF, so a typo could put it in the future
     # and keep a long block from ever counting as stale.
-    stale = today - newest > STALE_AFTER or newest > today
-    level = "error" if stale else "warning"
+    if newest > today:
+        reason = " That date is in the future; correct publish_date in the manifest."
+    elif today - newest > STALE_AFTER:
+        reason = f" That is more than {STALE_AFTER.days} days ago."
+    else:
+        reason = ""
+    level = "error" if reason else "warning"
     print(
         f"::{level}::INSP did not serve its listing, so this run was skipped. "
-        f"The newest sitrep was published {newest}. {error}",
+        f"The newest sitrep was published {newest}.{reason} {error}",
         flush=True,
     )
-    return 1 if stale else 0
+    return 1 if reason else 0
 
 
 def main(argv: list[str] | None = None) -> int:
