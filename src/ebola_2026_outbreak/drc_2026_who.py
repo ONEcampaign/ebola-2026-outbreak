@@ -407,6 +407,13 @@ def validate(
     for indicator, total in sums.iter_rows():
         expected = totals.get(indicator) or 0.0
         if total == expected:
+            if any(entry[:2] == (indicator, total) for entry in KNOWN_TOTAL_ERRORS):
+                logger.warning(
+                    "%s: Total row now matches the countries' sum of %s; "
+                    "remove its KNOWN_TOTAL_ERRORS entry",
+                    indicator,
+                    total,
+                )
             continue
         message = f"{indicator}: countries sum to {total}, Total row says {expected}"
         if (indicator, total, expected) in KNOWN_TOTAL_ERRORS:

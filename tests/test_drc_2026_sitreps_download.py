@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import httpx
@@ -619,6 +619,12 @@ def test_describe_response_survives_a_wrong_charset() -> None:
     assert "title='Attention'" in dlm.describe_response(page)
 
 
+@pytest.fixture(autouse=True)
+def no_github_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `main` from appending to the CI runner's step outputs."""
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+
 def write_manifest(path: Path, publish_date: date) -> Path:
     """Write a one-row manifest whose newest publish date is `publish_date`."""
     row = dict.fromkeys(MANIFEST_SCHEMA.names()) | {
@@ -646,6 +652,54 @@ def test_main_skips_a_blocked_run_with_a_warning(
     assert "X-WP-TotalPages" in out
 
 
+def test_blocked_download_marks_the_run_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a blocked download sets the output that skips the workflow's check."""
+    manifest = write_manifest(tmp_path / "manifest.csv", datetime.now(UTC).date())
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(dlm, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(dlm, "get", lambda url: wp_response([], None))
+    monkeypatch.setattr(dlm.time, "sleep", lambda _: None)
+    assert dlm.main(["check"]) == 0
+    assert not output.exists()
+    assert dlm.main([]) == 0
+    assert output.read_text() == f"{dlm.SKIPPED_OUTPUT}\n"
+
+
+def test_blocked_media_listing_leaves_the_manifest_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block after the posts listing succeeds writes nothing."""
+    manifest = tmp_path / "manifest.csv"
+    before = dlm.MANIFEST_PATH.read_bytes()
+    manifest.write_bytes(before)
+    # Run on the committed manifest's newest date, so it never counts as stale.
+    newest = pl.read_csv(manifest, schema=MANIFEST_SCHEMA)["publish_date"].max()
+    assert isinstance(newest, date)
+    frozen = datetime.combine(newest, datetime.min.time(), tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> "FrozenDatetime":
+            return cls.fromtimestamp(frozen.timestamp(), tz)
+
+    monkeypatch.setattr(dlm, "datetime", FrozenDatetime)
+    sitrep_dir = tmp_path / "sitreps"
+    monkeypatch.setattr(dlm, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(dlm, "SITREP_DIR", sitrep_dir)
+    monkeypatch.setattr(
+        dlm,
+        "get",
+        lambda url: wp_response([], 1) if "/posts" in url else wp_response([], None),
+    )
+    monkeypatch.setattr(dlm.time, "sleep", lambda _: None)
+    assert dlm.main([]) == 0
+    assert manifest.read_bytes() == before
+    assert not sitrep_dir.exists()
+
+
 def test_handle_unavailable_fails_once_the_newest_sitrep_is_stale(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -659,7 +713,7 @@ def test_handle_unavailable_fails_once_the_newest_sitrep_is_stale(
     assert dlm.handle_unavailable(error, manifest_path=stale, today=today) == 1
     last = capsys.readouterr().out.splitlines()[-1]
     assert last.startswith("::error::")
-    assert "more than 4 days ago" in last
+    assert f"more than {dlm.STALE_AFTER.days} days ago" in last
 
 
 def test_handle_unavailable_fails_on_a_future_publish_date(
@@ -667,10 +721,14 @@ def test_handle_unavailable_fails_on_a_future_publish_date(
 ) -> None:
     """A misprinted future date must not keep a long block from failing."""
     today = date(2026, 12, 21)
-    future = write_manifest(tmp_path / "manifest.csv", date(2027, 12, 20))
     error = dlm.ListingUnavailableError("blocked")
+    tomorrow = write_manifest(tmp_path / "a.csv", today + dlm.FUTURE_TOLERANCE)
+    assert dlm.handle_unavailable(error, manifest_path=tomorrow, today=today) == 0
+    future = write_manifest(
+        tmp_path / "b.csv", today + dlm.FUTURE_TOLERANCE + timedelta(days=1)
+    )
     assert dlm.handle_unavailable(error, manifest_path=future, today=today) == 1
-    assert "in the future" in capsys.readouterr().out
+    assert "in the future" in capsys.readouterr().out.splitlines()[-1]
 
 
 def test_handle_unavailable_rejects_a_manifest_without_dates(tmp_path: Path) -> None:

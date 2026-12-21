@@ -235,6 +235,43 @@ def test_known_total_error_warns(
         parse_who_table(revised, retrieved_at=RETRIEVED_AT)
 
 
+def deaths_table(by_country: dict[str, float]) -> pl.DataFrame:
+    """Confirmed deaths for 15 December 2026, one row per country."""
+    return pl.DataFrame(
+        {
+            "date": [date(2026, 12, 15)] * len(by_country),
+            "country": list(by_country),
+            "indicator": [who.CONFIRMED_DEATHS] * len(by_country),
+            "value": list(by_country.values()),
+        }
+    )
+
+
+DEATHS_15_DEC = {
+    "Democratic Republic of the Congo": 6710.0,
+    "Uganda": 2.0,
+    "Kenya": 2.0,
+}
+
+
+def test_listed_15_december_deaths_total_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """WHO's 15 December table, whose Total row says 6 710, is accepted."""
+    totals = {who.CONFIRMED_DEATHS: 6710.0}
+    who.validate(deaths_table(DEATHS_15_DEC), totals=totals)
+    assert "listed in KNOWN_TOTAL_ERRORS" in caplog.text
+    revised = DEATHS_15_DEC | {"Kenya": 3.0}
+    with pytest.raises(ValueError, match="Confirmed deaths"):
+        who.validate(deaths_table(revised), totals=totals)
+
+
+def test_corrected_known_total_error_warns(caplog: pytest.LogCaptureFixture) -> None:
+    """Once WHO fixes a listed Total row, the log says to remove the entry."""
+    who.validate(deaths_table(DEATHS_15_DEC), totals={who.CONFIRMED_DEATHS: 6714.0})
+    assert "remove its KNOWN_TOTAL_ERRORS entry" in caplog.text
+
+
 def test_unrelated_image_is_not_reported_as_table() -> None:
     html = '<html><h2>Ebola disease (Bundibugyo virus)</h2><img src="/logo.svg"></html>'
     with pytest.raises(ValueError, match="No table after heading"):

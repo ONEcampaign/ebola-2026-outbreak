@@ -48,6 +48,7 @@ jobs:
 
       # The manifest records media already seen, so only new sitreps download.
       - name: Download new sitreps
+        id: download
         run: uv run python src/ebola_2026_outbreak/drc_2026_sitreps_download.py
 
       # The only step with the model API keys. It caches each new sitrep's
@@ -125,8 +126,10 @@ jobs:
 
       # Fails the run when a SitRep post on INSP has no attached PDF in the
       # manifest, or a day between the first and last report date has no
-      # sitrep, after the data above is pushed.
+      # sitrep, after the data above is pushed. Skipped when INSP blocked the
+      # download, since the manifest it reads was not refreshed.
       - name: Check every sitrep was scraped
+        if: steps.download.outputs.skipped != 'true'
         run: uv run python src/ebola_2026_outbreak/drc_2026_sitreps_download.py check
 
       # continue-on-error hides a zone failure from the job result. This step

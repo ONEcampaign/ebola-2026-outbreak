@@ -34,6 +34,7 @@ ministry file keeps it, so no processed report changes file.
 import argparse
 import html
 import logging
+import os
 import re
 import sys
 import time
@@ -108,10 +109,19 @@ WP_TOTAL_PAGES = "X-WP-TotalPages"
 # attempts span almost four minutes.
 LISTING_RETRY_WAITS_S = (10, 30, 60, 120)
 # INSP's host serves a bot check ("One moment, please...") for hours at a time,
-# and runs every 2 hours, so a blocked run is skipped. Sitreps are published at
-# most 3 days apart, so a newest publish date older than this means the block
-# is hiding sitreps and the run fails.
-STALE_AFTER = timedelta(days=4)
+# and runs every 2 hours, so a blocked run is skipped. It fails instead once the
+# manifest's newest publish date is older than this. That age includes INSP's
+# upload lag as well as the gap between sitreps: it reached 4 days on 25
+# November, and 8 days on 13 August, when INSP uploaded sitreps 83-89 at once.
+# A block during a lull that long still fails the run.
+STALE_AFTER = timedelta(days=7)
+# The publish date is printed in DRC time (UTC+1 or +2), so a sitrep can be dated a
+# day after the UTC run date that downloads it. Only a date beyond this is
+# treated as a misprint.
+FUTURE_TOLERANCE = timedelta(days=1)
+# Set in GITHUB_OUTPUT when a blocked download skips the run, so the workflow
+# can skip the check, which would otherwise read the unrefreshed manifest.
+SKIPPED_OUTPUT = "skipped=true"
 # Headers that identify who answered. Cloudflare sets `cf-mitigated: challenge`
 # on a bot challenge, and `cf-ray` is the id INSP needs to find the request.
 DIAGNOSTIC_HEADERS = ("content-type", "server", "cf-mitigated", "cf-ray")
@@ -768,7 +778,8 @@ def handle_unavailable(
     """Skip a run INSP blocked, unless the newest sitrep is stale.
 
     Prints a GitHub Actions warning, or an error once the manifest's newest
-    publish date is older than STALE_AFTER or later than today.
+    publish date is older than STALE_AFTER or more than FUTURE_TOLERANCE
+    after today.
 
     Returns:
         0 to skip the run, 1 when the newest sitrep is stale or dated in the
@@ -779,7 +790,7 @@ def handle_unavailable(
         raise ValueError(f"{manifest_path.name} has no publish dates") from error
     # The date is printed in the PDF, so a typo could put it in the future
     # and keep a long block from ever counting as stale.
-    if newest > today:
+    if newest > today + FUTURE_TOLERANCE:
         reason = " That date is in the future; correct publish_date in the manifest."
     elif today - newest > STALE_AFTER:
         reason = f" That is more than {STALE_AFTER.days} days ago."
@@ -792,6 +803,14 @@ def handle_unavailable(
         flush=True,
     )
     return 1 if reason else 0
+
+
+def mark_skipped() -> None:
+    """Tell later workflow steps that this run's download was skipped."""
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a") as file:
+            file.write(f"{SKIPPED_OUTPUT}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -814,6 +833,8 @@ def main(argv: list[str] | None = None) -> int:
             return check_complete()
         download_all()
     except ListingUnavailableError as error:
+        if args.command == "download":
+            mark_skipped()
         return handle_unavailable(
             error, manifest_path=MANIFEST_PATH, today=datetime.now(UTC).date()
         )
