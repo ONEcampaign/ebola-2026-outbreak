@@ -6,6 +6,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from ebola_2026_outbreak import drc_2026_who as who
 from ebola_2026_outbreak.drc_2026_who import (
     OUTPUT_PATH,
     canonical_country,
@@ -209,6 +210,28 @@ def test_non_strict_total_mismatch_warns(caplog: pytest.LogCaptureFixture) -> No
     df = parse_who_table(html, retrieved_at=RETRIEVED_AT)
     assert _value(df, "Democratic Republic of the Congo", "Recovered") == 2560
     assert "Recovered: countries sum to" in caplog.text
+
+
+def test_known_total_error_warns(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed mismatch keeps the capture; the same indicator off by more fails."""
+    html = FIXTURE.read_text().replace(">9 552<", ">9 553<", 1)
+    with pytest.raises(ValueError, match="Confirmed cases"):
+        parse_who_table(html, retrieved_at=RETRIEVED_AT)
+    total = (
+        parse_who_table(FIXTURE.read_text(), retrieved_at=RETRIEVED_AT)
+        .filter(pl.col("indicator") == "Confirmed cases")["value"]
+        .sum()
+    )
+    monkeypatch.setattr(
+        who,
+        "KNOWN_TOTAL_ERRORS",
+        frozenset({("Confirmed cases", total + 1, total)}),
+    )
+    df = parse_who_table(html, retrieved_at=RETRIEVED_AT)
+    assert df.height
+    assert "listed in KNOWN_TOTAL_ERRORS" in caplog.text
 
 
 def test_unrelated_image_is_not_reported_as_table() -> None:
