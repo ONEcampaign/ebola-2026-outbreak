@@ -132,11 +132,30 @@ def test_oversized_record_drops_page_markdown(tmp_path: Path) -> None:
     assert kept == result._replace(response={"model": "mistral-ocr-4-1"})
 
 
+def _replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer each committed golden PDF with its recorded responses and words.
+
+    Downloads fail, so a missing committed PDF cannot reach the network.
+    """
+    by_date = {r.report_date: r for r in REPORTS}
+    monkeypatch.setattr(golden.fetch, "get", _fake_get({}))
+    monkeypatch.setattr(
+        golden, "dump_words", lambda pdf, _: WORDS_DIR / by_date[pdf.stem].words
+    )
+    monkeypatch.setattr(
+        golden,
+        "EXTRACT",
+        {
+            e: lambda pdf, e=e: read_recorded(e, by_date[pdf.stem])
+            for e in ("gemini", "mistral")
+        },
+    )
+
+
 def test_run_logs_a_failed_report_and_scores_the_rest(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     failing, *rest = REPORTS[:3]
-    by_name = {r.report_date: r for r in REPORTS}
 
     def failing_score(records: Records, **kwargs: Any) -> Score:
         """Score `records`, failing on the report named `failing`."""
@@ -144,24 +163,10 @@ def test_run_logs_a_failed_report_and_scores_the_rest(
             raise ValueError("bad row")
         return score(records, **kwargs)
 
-    monkeypatch.setattr(golden, "fetch_pdf", lambda report, _: Path(report.report_date))
-    monkeypatch.setattr(golden, "copy_name", lambda report, pdf: "ministry")
-    monkeypatch.setattr(
-        golden,
-        "dump_words",
-        lambda pdf, _: WORDS_DIR / by_name[pdf.name].words,
-    )
+    _replay(monkeypatch)
     monkeypatch.setattr(golden, "score", failing_score)
-    monkeypatch.setattr(
-        golden,
-        "EXTRACT",
-        {
-            e: lambda pdf, e=e: read_recorded(e, by_name[pdf.name])
-            for e in ("gemini", "mistral")
-        },
-    )
 
-    assert golden.run(limit=3) == 1
+    assert golden.run(limit=3, pdf_dirs=[golden.PDF_DIR]) == 1
     captured = capsys.readouterr()
     assert f"SitRep {failing.sitrep_no}" in captured.err
     assert "scoring failed: bad row" in captured.err
@@ -170,6 +175,73 @@ def test_run_logs_a_failed_report_and_scores_the_rest(
             f"SitRep {report.sitrep_no} ({report.report_date}, ministry copy): "
             "0 accepted-wrong" in (captured.out)
         )
+
+
+def test_run_names_and_warns_on_an_insp_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A local file matching only the INSP hash is scored as the INSP copy."""
+    first = REPORTS[0]
+    as_insp = first._replace(
+        sha256="0" * 64, insp_url="https://insp/x.pdf", insp_sha256=first.sha256
+    )
+    monkeypatch.setattr(golden, "load_reports", lambda: [as_insp])
+    _replay(monkeypatch)
+
+    assert golden.run(pdf_dirs=[golden.PDF_DIR]) == 0
+    out = capsys.readouterr().out
+    assert f"SitRep {first.sitrep_no} ({first.report_date}, INSP copy)" in out
+    assert "Using the INSP copy" in caplog.text
+
+
+def test_pdf_warns_when_it_downloads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    report = _report(b"ministry", b"insp")
+    served = {report.source_url: b"ministry"}
+    monkeypatch.setattr(golden.fetch, "get", _fake_get(served))
+
+    path, copy = golden._pdf(report, {}, tmp_path)
+    assert (path.read_bytes(), copy) == (b"ministry", "ministry")
+    assert "No local copy of SitRep 157" in caplog.text
+
+
+def test_main_rejects_a_missing_pdf_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A mistyped --pdf-dir fails instead of downloading every PDF."""
+
+    def no_call(pdf: Path) -> ModelResult:
+        """Stand in for a paid model client, which this test must not reach."""
+        raise AssertionError(f"model called on {pdf}")
+
+    monkeypatch.setattr(golden, "EXTRACT", {"gemini": no_call, "mistral": no_call})
+    monkeypatch.setattr(golden.fetch, "get", _fake_get({}))
+    for bad in (str(tmp_path / "missing"), ""):
+        with pytest.raises(SystemExit):
+            golden.main(["run", "--pdf-dir", bad])
+
+
+@pytest.mark.parametrize("argv", [["run"], ["record", "--limit", "1"]])
+def test_main_defaults_to_the_committed_pdfs(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The weekly workflow passes no --pdf-dir, so this default keeps it offline."""
+    received: list[object] = []
+
+    def capture(*args: object, pdf_dirs: object, **kwargs: object) -> int:
+        """Record the directories `main` passes, instead of running a client."""
+        received.append(pdf_dirs)
+        return 0
+
+    monkeypatch.setattr(golden, "run", capture)
+    monkeypatch.setattr(golden, "record", capture)
+    assert golden.main(argv) == 0
+    assert received == [[golden.PDF_DIR]]
 
 
 def _fake_get(served: dict[str, bytes]) -> Any:
@@ -260,7 +332,7 @@ def test_local_insp_copy_is_used_before_download(
     monkeypatch.setattr(golden.fetch, "get", _fake_get({}))
 
     local = golden._local_pdfs([tmp_path])
-    assert golden._pdf(report, local, tmp_path) == tmp_path / "25746.pdf"
+    assert golden._pdf(report, local, tmp_path) == (tmp_path / "25746.pdf", "INSP")
 
 
 def test_every_golden_report_has_its_ministry_copy_committed() -> None:
@@ -271,12 +343,10 @@ def test_every_golden_report_has_its_ministry_copy_committed() -> None:
     assert len(local) == len(golden.load_reports())
 
 
-def test_copy_name_tells_the_ministry_copy_from_insp(tmp_path: Path) -> None:
+def test_copy_name_tells_the_ministry_copy_from_insp() -> None:
     report = _report(b"ministry", b"insp")
-    (tmp_path / "m.pdf").write_bytes(b"ministry")
-    (tmp_path / "i.pdf").write_bytes(b"insp")
-    assert golden.copy_name(report, tmp_path / "m.pdf") == "ministry"
-    assert golden.copy_name(report, tmp_path / "i.pdf") == "INSP"
+    assert golden.copy_name(report, report.sha256) == "ministry"
+    assert golden.copy_name(report, report.insp_sha256) == "INSP"
 
 
 def test_golden_reports_name_insp_copies_by_url() -> None:

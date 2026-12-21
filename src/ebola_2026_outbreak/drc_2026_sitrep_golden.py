@@ -28,13 +28,14 @@ Subcommands:
 - `run` is the live check, run weekly by `.github/workflows/sitrep_golden.yml`.
   It takes each PDF from `--pdf-dir` by sha256, or downloads it from the
   ministry URL, falling back to the INSP copy, and checks its sha256. The
-  workflow passes `PDF_DIR`, the committed ministry copies, so it downloads
-  nothing. The INSP copies are other files of the same reports. Their table
-  rows read the same as the ministry copies', but some banners do not (141
-  prints 2 213 recoveries, 151 a CFR of 48,2 %), and the headline truth is
-  read from the ministry copies. Each report's line names the copy scored,
-  and a fallback logs a warning. It runs both clients without the cache, and
-  prints accepted-wrong values, the flag rate and the returned model ids. It
+  default `--pdf-dir` is `PDF_DIR`, the committed ministry copies, so the
+  workflow downloads nothing. The INSP copies are other files of the same
+  reports. Their table rows read the same as the ministry copies', but some
+  banners do not (141 prints 2 213 recoveries, 151 a CFR of 48,2 %), and the
+  headline truth is read from the ministry copies. Each report's line names
+  the copy scored, and a download or any copy other than the ministry's logs
+  a warning. It runs both clients without the cache, and prints
+  accepted-wrong values, the flag rate and the returned model ids. It
   exits 1 on any accepted-wrong value, a returned model id that differs from
   the recorded one, or an extractor error, and 2 when it could only fail on
   its sources, because no URL of a report serves its recorded PDF.
@@ -337,15 +338,31 @@ def _local_pdfs(pdf_dirs: Iterable[Path]) -> dict[str, Path]:
     return {sha256_file(p): p for d in pdf_dirs for p in sorted(d.glob("*.pdf"))}
 
 
-def copy_name(report: Report, pdf: Path) -> str:
-    """Which copy of a report `pdf` is, as `ministry` or `INSP`."""
-    return "ministry" if sha256_file(pdf) == report.sha256 else "INSP"
+def copy_name(report: Report, sha256: str) -> str:
+    """Which copy of a report the file with `sha256` is: `ministry` or `INSP`."""
+    return "ministry" if sha256 == report.sha256 else "INSP"
 
 
-def _pdf(report: Report, local: Mapping[str, Path], directory: Path) -> Path:
-    """A local copy of a golden PDF matched by sha256, or one downloaded."""
-    copy = next((local[sha] for _, sha in report.sources() if sha in local), None)
-    return copy or fetch_pdf(report, directory)
+def _pdf(
+    report: Report, local: Mapping[str, Path], directory: Path
+) -> tuple[Path, str]:
+    """A golden PDF and which copy it is, from `local` by sha256 or downloaded.
+
+    Downloading, or using a copy other than the ministry's, logs a warning:
+    the headline truth was read from the ministry copies.
+    """
+    label = f"SitRep {report.sitrep_no} ({report.report_date})"
+    sha256 = next((sha for _, sha in report.sources() if sha in local), None)
+    if sha256 is None:
+        logger.warning("No local copy of %s; downloading it", label)
+        path = fetch_pdf(report, directory)
+        sha256 = sha256_file(path)
+    else:
+        path = local[sha256]
+    copy = copy_name(report, sha256)
+    if copy != "ministry":
+        logger.warning("Using the %s copy of %s: %s", copy, label, path)
+    return path, copy
 
 
 # Commands
@@ -368,15 +385,15 @@ def record(
     local = _local_pdfs(pdf_dirs)
     with tempfile.TemporaryDirectory() as tmp:
         for report in load_reports()[:limit]:
-            pdf = _pdf(report, local, Path(tmp))
+            pdf, copy = _pdf(report, local, Path(tmp))
             for extractor in extractors:
                 result = EXTRACT[extractor](pdf)
                 path = write_recorded(extractor, report, result)
                 logger.info(
-                    "Recorded %s for %s (%s) to %s",
+                    "Recorded %s for %s (%s copy) to %s",
                     result.model_id_returned,
                     report.report_date,
-                    pdf.name,
+                    copy,
                     path.relative_to(ROOT),
                 )
 
@@ -404,7 +421,7 @@ def run(*, limit: int | None = None, pdf_dirs: Iterable[Path] = ()) -> int:
         for report in load_reports()[:limit]:
             label = f"SitRep {report.sitrep_no} ({report.report_date})"
             try:
-                pdf = _pdf(report, local, Path(tmp))
+                pdf, copy = _pdf(report, local, Path(tmp))
             except SourceError as e:
                 source_failures.append(str(e))
                 continue
@@ -446,10 +463,7 @@ def run(*, limit: int | None = None, pdf_dirs: Iterable[Path] = ()) -> int:
             cells = outcome.flagged
             flagged += cells
             total += truth_cells(report_truth)
-            scored = (
-                f"SitRep {report.sitrep_no} ({report.report_date}, "
-                f"{copy_name(report, pdf)} copy)"
-            )
+            scored = f"SitRep {report.sitrep_no} ({report.report_date}, {copy} copy)"
             print(
                 f"{scored}: {len(wrong)} accepted-wrong, {cells} flagged of "
                 f"{truth_cells(report_truth)}; models "
@@ -470,6 +484,20 @@ def run(*, limit: int | None = None, pdf_dirs: Iterable[Path] = ()) -> int:
     return 2 if source_failures else 0
 
 
+def _directory(value: str) -> Path:
+    """An existing directory, for `--pdf-dir`.
+
+    Raises:
+        argparse.ArgumentTypeError: If `value` is not a directory, so a
+            mistyped path fails instead of quietly downloading every PDF.
+    """
+    path = Path(value)
+    # Path("") is the working directory, so an unset shell variable would pass.
+    if not value or not path.is_dir():
+        raise argparse.ArgumentTypeError(f"{value} is not a directory")
+    return path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the `record` or `run` subcommand."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -484,18 +512,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     for sub in (record_parser, run_parser):
         sub.add_argument(
             "--pdf-dir",
-            type=Path,
+            type=_directory,
             action="append",
-            default=[],
-            help="directory of local PDFs, matched by sha256 (repeatable)",
+            help="directory of local PDFs, matched by sha256 (repeatable; "
+            f"default: {PDF_DIR.relative_to(ROOT)})",
         )
     args = parser.parse_args(argv)
+    pdf_dirs = args.pdf_dir or [PDF_DIR]
 
     if args.command == "record":
         extractors = [args.extractor] if args.extractor else EXTRACTORS
-        record(extractors, limit=args.limit, pdf_dirs=args.pdf_dir)
+        record(extractors, limit=args.limit, pdf_dirs=pdf_dirs)
         return 0
-    return run(limit=args.limit, pdf_dirs=args.pdf_dir)
+    return run(limit=args.limit, pdf_dirs=pdf_dirs)
 
 
 if __name__ == "__main__":
