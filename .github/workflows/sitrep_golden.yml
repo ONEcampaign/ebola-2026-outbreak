@@ -34,12 +34,13 @@ jobs:
         run: uv sync --frozen --no-dev
 
       # Exit 1 means an accepted value is wrong, a model id changed, or a model
-      # call failed. Exit 2 means a golden PDF's URL died or its file changed.
+      # call failed. Exit 2 means a golden PDF is missing from the committed
+      # copies and could not be downloaded.
       - name: Run golden check
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
-        run: uv run python src/ebola_2026_outbreak/drc_2026_sitrep_golden.py run
+        run: uv run python src/ebola_2026_outbreak/drc_2026_sitrep_golden.py run --pdf-dir tests/fixtures/sitrep_golden/pdfs
 
       - name: Open an issue
         if: failure()
@@ -49,4 +50,4 @@ jobs:
         run: |
           gh issue create \
             --title "Sitrep golden check failed $(date -u +%Y-%m-%d)" \
-            --body "@mharoruiz The weekly golden check failed. An accepted value differs from the truth, a returned model id changed, a model call failed, or a golden PDF's URL died or its file changed. The run log names each failure: $RUN_URL"
+            --body "@mharoruiz The weekly golden check failed. An accepted value differs from the truth, a returned model id changed, a model call failed, or a golden PDF is missing from the committed copies. The run log names each failure: $RUN_URL"

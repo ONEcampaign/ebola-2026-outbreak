@@ -145,6 +145,7 @@ def test_run_logs_a_failed_report_and_scores_the_rest(
         return score(records, **kwargs)
 
     monkeypatch.setattr(golden, "fetch_pdf", lambda report, _: Path(report.report_date))
+    monkeypatch.setattr(golden, "copy_name", lambda report, pdf: "ministry")
     monkeypatch.setattr(
         golden,
         "dump_words",
@@ -166,8 +167,8 @@ def test_run_logs_a_failed_report_and_scores_the_rest(
     assert "scoring failed: bad row" in captured.err
     for report in rest:
         assert (
-            f"SitRep {report.sitrep_no} ({report.report_date}): 0 accepted-wrong"
-            in (captured.out)
+            f"SitRep {report.sitrep_no} ({report.report_date}, ministry copy): "
+            "0 accepted-wrong" in (captured.out)
         )
 
 
@@ -197,19 +198,52 @@ def _report(ministry: bytes, insp: bytes | None) -> Report:
 
 
 def test_fetch_falls_back_to_the_insp_copy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A fallback is used, but warns, since its banner can differ."""
     report = _report(b"ministry", b"insp")
     monkeypatch.setattr(golden.fetch, "get", _fake_get({report.insp_url: b"insp"}))
 
     assert golden.fetch_pdf(report, tmp_path).read_bytes() == b"insp"
+    assert f"Using {report.insp_url}" in caplog.text
+    assert "SOURCE GONE" in caplog.text
+
+
+def test_fetch_from_the_first_copy_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    report = _report(b"ministry", b"insp")
+    served = {report.source_url: b"ministry"}
+    monkeypatch.setattr(golden.fetch, "get", _fake_get(served))
+
+    assert golden.fetch_pdf(report, tmp_path).read_bytes() == b"ministry"
+    assert not caplog.records
+
+
+def test_fetch_reports_a_non_pdf_as_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An HTML page served with status 200 is not a changed source."""
+    report = _report(b"%PDF-ministry", None)
+    page = b"<html><title>One moment, please...</title></html>"
+    monkeypatch.setattr(golden.fetch, "get", _fake_get({report.source_url: page}))
+
+    with pytest.raises(golden.SourceError) as e:
+        golden.fetch_pdf(report, tmp_path)
+    assert "SOURCE UNAVAILABLE" in str(e.value)
+    assert "SOURCE CHANGED" not in str(e.value)
+    assert "title='One moment, please...'" in str(e.value)
 
 
 def test_fetch_names_every_failed_copy(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     report = _report(b"ministry", b"insp")
-    served = {report.source_url: b"changed"}
+    served = {report.source_url: b"%PDF-changed"}
     monkeypatch.setattr(golden.fetch, "get", _fake_get(served))
 
     with pytest.raises(golden.SourceError) as e:
@@ -227,6 +261,22 @@ def test_local_insp_copy_is_used_before_download(
 
     local = golden._local_pdfs([tmp_path])
     assert golden._pdf(report, local, tmp_path) == tmp_path / "25746.pdf"
+
+
+def test_every_golden_report_has_its_ministry_copy_committed() -> None:
+    """The weekly check reads these, so each report must have its own."""
+    local = golden._local_pdfs([golden.PDF_DIR])
+    missing = [r.sitrep_no for r in golden.load_reports() if r.sha256 not in local]
+    assert not missing, f"no committed ministry PDF for SitReps {missing}"
+    assert len(local) == len(golden.load_reports())
+
+
+def test_copy_name_tells_the_ministry_copy_from_insp(tmp_path: Path) -> None:
+    report = _report(b"ministry", b"insp")
+    (tmp_path / "m.pdf").write_bytes(b"ministry")
+    (tmp_path / "i.pdf").write_bytes(b"insp")
+    assert golden.copy_name(report, tmp_path / "m.pdf") == "ministry"
+    assert golden.copy_name(report, tmp_path / "i.pdf") == "INSP"
 
 
 def test_golden_reports_name_insp_copies_by_url() -> None:

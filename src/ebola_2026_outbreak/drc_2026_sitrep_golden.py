@@ -28,8 +28,12 @@ Subcommands:
 - `run` is the live check, run weekly by `.github/workflows/sitrep_golden.yml`.
   It takes each PDF from `--pdf-dir` by sha256, or downloads it from the
   ministry URL, falling back to the INSP copy, and checks its sha256. The
-  INSP copies are other files of the same reports. Their table rows read the
-  same as the ministry copies'. It runs both clients without the cache, and
+  workflow passes `PDF_DIR`, the committed ministry copies, so it downloads
+  nothing. The INSP copies are other files of the same reports. Their table
+  rows read the same as the ministry copies', but some banners do not (141
+  prints 2 213 recoveries, 151 a CFR of 48,2 %), and the headline truth is
+  read from the ministry copies. Each report's line names the copy scored,
+  and a fallback logs a warning. It runs both clients without the cache, and
   prints accepted-wrong values, the flag rate and the returned model ids. It
   exits 1 on any accepted-wrong value, a returned model id that differs from
   the recorded one, or an extractor error, and 2 when it could only fail on
@@ -68,7 +72,7 @@ from ebola_2026_outbreak.drc_2026_sitrep_schema import (
     sha256_file,
 )
 from ebola_2026_outbreak.drc_2026_sitrep_textlayer import dump_words
-from ebola_2026_outbreak.drc_2026_sitreps_download import ROOT
+from ebola_2026_outbreak.drc_2026_sitreps_download import ROOT, describe_response
 from ebola_2026_outbreak.drc_2026_sitreps_extract import ARBITRATION, Records, judge
 
 logger = logging.getLogger(__name__)
@@ -80,6 +84,11 @@ REPORTS_PATH = GOLDEN_DIR / "reports.csv"
 KPIS_PATH = GOLDEN_DIR / "kpis.csv"
 TRUTH_PATH = WORDS_DIR / "truth.csv"
 RECORDED_DIR = GOLDEN_DIR / "recorded"
+# The ministry copy of each golden report, so the weekly check needs no
+# download: the ministry host has served the runner something else.
+PDF_DIR = GOLDEN_DIR / "pdfs"
+# Every PDF starts with this; a file that does not is an error or bot page.
+PDF_MAGIC = b"%PDF-"
 
 # A recorded response above this size drops its per-page OCR output, which
 # normalise does not read.
@@ -289,6 +298,9 @@ def truth_cells(truth: Mapping[RowKey, Values]) -> int:
 def fetch_pdf(report: Report, directory: Path) -> Path:
     """Download a golden PDF and check its sha256, trying each copy in turn.
 
+    A copy other than the first logs a warning naming why the earlier ones
+    failed, since its banner can differ from the headline truth.
+
     Raises:
         SourceError: If no copy downloads as its recorded file, naming why
             each failed.
@@ -298,13 +310,21 @@ def fetch_pdf(report: Report, directory: Path) -> Path:
     errors: list[str] = []
     for url, expected in report.sources():
         try:
-            content = fetch.get(url).content
+            response = fetch.get(url)
         except httpx.HTTPError as e:
             errors.append(f"SOURCE GONE: {label} no longer downloads from {url}: {e}")
             continue
-        path.write_bytes(content)
+        path.write_bytes(response.content)
         if (sha256 := sha256_file(path)) == expected:
+            if errors:
+                logger.warning("Using %s for %s: %s", url, label, "; ".join(errors))
             return path
+        if not response.content.startswith(PDF_MAGIC):
+            errors.append(
+                f"SOURCE UNAVAILABLE: {label} at {url} is not a PDF "
+                f"({describe_response(response)})"
+            )
+            continue
         errors.append(
             f"SOURCE CHANGED: {label} at {url} has sha256 {sha256}, recorded {expected}"
         )
@@ -315,6 +335,11 @@ def fetch_pdf(report: Report, directory: Path) -> Path:
 def _local_pdfs(pdf_dirs: Iterable[Path]) -> dict[str, Path]:
     """PDFs in the directories by sha256."""
     return {sha256_file(p): p for d in pdf_dirs for p in sorted(d.glob("*.pdf"))}
+
+
+def copy_name(report: Report, pdf: Path) -> str:
+    """Which copy of a report `pdf` is, as `ministry` or `INSP`."""
+    return "ministry" if sha256_file(pdf) == report.sha256 else "INSP"
 
 
 def _pdf(report: Report, local: Mapping[str, Path], directory: Path) -> Path:
@@ -421,13 +446,17 @@ def run(*, limit: int | None = None, pdf_dirs: Iterable[Path] = ()) -> int:
             cells = outcome.flagged
             flagged += cells
             total += truth_cells(report_truth)
+            scored = (
+                f"SitRep {report.sitrep_no} ({report.report_date}, "
+                f"{copy_name(report, pdf)} copy)"
+            )
             print(
-                f"{label}: {len(wrong)} accepted-wrong, {cells} flagged of "
+                f"{scored}: {len(wrong)} accepted-wrong, {cells} flagged of "
                 f"{truth_cells(report_truth)}; models "
                 + ", ".join(f"{e}={r.model_id_returned}" for e, r in results.items())
             )
             failures.extend(
-                f"{label}: accepted {w.accepted} for {w.key} {w.field}, "
+                f"{scored}: accepted {w.accepted} for {w.key} {w.field}, "
                 f"truth {w.expected}"
                 for w in wrong
             )
