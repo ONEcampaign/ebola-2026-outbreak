@@ -6,6 +6,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from ebola_2026_outbreak import drc_2026_who as who
 from ebola_2026_outbreak.drc_2026_who import (
     OUTPUT_PATH,
     canonical_country,
@@ -209,6 +210,66 @@ def test_non_strict_total_mismatch_warns(caplog: pytest.LogCaptureFixture) -> No
     df = parse_who_table(html, retrieved_at=RETRIEVED_AT)
     assert _value(df, "Democratic Republic of the Congo", "Recovered") == 2560
     assert "Recovered: countries sum to" in caplog.text
+
+
+def test_known_total_error_warns(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed mismatch keeps the capture; the same indicator off by more fails."""
+    html = FIXTURE.read_text().replace(">9 552<", ">9 553<", 1)
+    total = (
+        parse_who_table(FIXTURE.read_text(), retrieved_at=RETRIEVED_AT)
+        .filter(pl.col("indicator") == "Confirmed cases")["value"]
+        .sum()
+    )
+    monkeypatch.setattr(
+        who,
+        "KNOWN_TOTAL_ERRORS",
+        frozenset({("Confirmed cases", total + 1, total)}),
+    )
+    df = parse_who_table(html, retrieved_at=RETRIEVED_AT)
+    assert df.height
+    assert "listed in KNOWN_TOTAL_ERRORS" in caplog.text
+    revised = FIXTURE.read_text().replace(">9 552<", ">9 554<", 1)
+    with pytest.raises(ValueError, match="Confirmed cases"):
+        parse_who_table(revised, retrieved_at=RETRIEVED_AT)
+
+
+def deaths_table(by_country: dict[str, float]) -> pl.DataFrame:
+    """Confirmed deaths for 15 December 2026, one row per country."""
+    return pl.DataFrame(
+        {
+            "date": [date(2026, 12, 15)] * len(by_country),
+            "country": list(by_country),
+            "indicator": [who.CONFIRMED_DEATHS] * len(by_country),
+            "value": list(by_country.values()),
+        }
+    )
+
+
+DEATHS_15_DEC = {
+    "Democratic Republic of the Congo": 6710.0,
+    "Uganda": 2.0,
+    "Kenya": 2.0,
+}
+
+
+def test_listed_15_december_deaths_total_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """WHO's 15 December table, whose Total row says 6 710, is accepted."""
+    totals = {who.CONFIRMED_DEATHS: 6710.0}
+    who.validate(deaths_table(DEATHS_15_DEC), totals=totals)
+    assert "listed in KNOWN_TOTAL_ERRORS" in caplog.text
+    revised = DEATHS_15_DEC | {"Kenya": 3.0}
+    with pytest.raises(ValueError, match="Confirmed deaths"):
+        who.validate(deaths_table(revised), totals=totals)
+
+
+def test_corrected_known_total_error_warns(caplog: pytest.LogCaptureFixture) -> None:
+    """Once WHO fixes a listed Total row, the log says to remove the entry."""
+    who.validate(deaths_table(DEATHS_15_DEC), totals={who.CONFIRMED_DEATHS: 6714.0})
+    assert "remove its KNOWN_TOTAL_ERRORS entry" in caplog.text
 
 
 def test_unrelated_image_is_not_reported_as_table() -> None:

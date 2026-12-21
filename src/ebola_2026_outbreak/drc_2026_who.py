@@ -73,6 +73,16 @@ HEADER_MATCH_CUTOFF = 0.9
 # WHO's own Total row is occasionally off for the others (Recovered sums to
 # 1 970 against 1 960 on 24 September 2026), which only logs a warning.
 STRICT_INDICATORS = frozenset({CONFIRMED_CASES, CONFIRMED_DEATHS})
+# Strict-indicator mismatches checked by hand and found to be errors in WHO's
+# Total row, as (indicator, countries' sum, Total row). Each only logs a warning.
+# Any other mismatch, including a later revision of these, still fails.
+KNOWN_TOTAL_ERRORS = frozenset(
+    {
+        # Table of 15 December 2026 (captured from 18 December): the Total row
+        # repeats DRC's 6 710 and leaves out Uganda's and Kenya's 2 deaths each.
+        (CONFIRMED_DEATHS, 6714.0, 6710.0),
+    }
+)
 
 KEY = ["date", "country", "indicator"]
 SCHEMA = pl.Schema(
@@ -397,9 +407,18 @@ def validate(
     for indicator, total in sums.iter_rows():
         expected = totals.get(indicator) or 0.0
         if total == expected:
+            if any(entry[:2] == (indicator, total) for entry in KNOWN_TOTAL_ERRORS):
+                logger.warning(
+                    "%s: Total row now matches the countries' sum of %s; "
+                    "remove its KNOWN_TOTAL_ERRORS entry",
+                    indicator,
+                    total,
+                )
             continue
         message = f"{indicator}: countries sum to {total}, Total row says {expected}"
-        if indicator in strict_indicators:
+        if (indicator, total, expected) in KNOWN_TOTAL_ERRORS:
+            message += " (listed in KNOWN_TOTAL_ERRORS)"
+        elif indicator in strict_indicators:
             raise ValueError(message)
         logger.warning(message)
 

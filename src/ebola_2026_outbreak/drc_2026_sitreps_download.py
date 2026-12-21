@@ -34,6 +34,7 @@ ministry file keeps it, so no processed report changes file.
 import argparse
 import html
 import logging
+import os
 import re
 import sys
 import time
@@ -107,6 +108,20 @@ WP_TOTAL_PAGES = "X-WP-TotalPages"
 # headers. The HTML pages INSP sends instead outlast a few seconds, so the five
 # attempts span almost four minutes.
 LISTING_RETRY_WAITS_S = (10, 30, 60, 120)
+# INSP's host serves a bot check ("One moment, please...") for hours at a time,
+# and runs every 2 hours, so a blocked run is skipped. It fails instead once the
+# manifest's newest publish date is older than this. That age includes INSP's
+# upload lag as well as the gap between sitreps: it reached 4 days on 25
+# November, and 8 days on 13 August, when INSP uploaded sitreps 83-89 at once.
+# A block during a lull that long still fails the run.
+STALE_AFTER = timedelta(days=7)
+# The publish date is printed in DRC time (UTC+1 or +2), so a sitrep can be dated a
+# day after the UTC run date that downloads it. Only a date beyond this is
+# treated as a misprint.
+FUTURE_TOLERANCE = timedelta(days=1)
+# Set in GITHUB_OUTPUT when a blocked download skips the run, so the workflow
+# can skip the check, which would otherwise read the unrefreshed manifest.
+SKIPPED_OUTPUT = "skipped=true"
 # Headers that identify who answered. Cloudflare sets `cf-mitigated: challenge`
 # on a bot challenge, and `cf-ray` is the id INSP needs to find the request.
 DIAGNOSTIC_HEADERS = ("content-type", "server", "cf-mitigated", "cf-ray")
@@ -162,6 +177,10 @@ MANIFEST_SCHEMA = pl.Schema(
         "source_url": pl.String,
     }
 )
+
+
+class ListingUnavailableError(ValueError):
+    """INSP answered a listing page without its paging header on every attempt."""
 
 
 class MediaItem(TypedDict):
@@ -337,7 +356,8 @@ def get_wordpress_page(url: str) -> httpx.Response:
     `X-WP-TotalPages`, so a missing header is treated as transient.
 
     Raises:
-        ValueError: If the header is still missing after every attempt.
+        ListingUnavailableError: If the header is still missing after every
+            attempt.
     """
     response = get(url)
     for wait_s in LISTING_RETRY_WAITS_S:
@@ -354,7 +374,7 @@ def get_wordpress_page(url: str) -> httpx.Response:
         response = get(url)
     if WP_TOTAL_PAGES in response.headers:
         return response
-    raise ValueError(
+    raise ListingUnavailableError(
         f"{url} returned no {WP_TOTAL_PAGES} header after "
         f"{len(LISTING_RETRY_WAITS_S) + 1} attempts ({describe_response(response)})"
     )
@@ -752,8 +772,52 @@ def download_all() -> None:
     )
 
 
+def handle_unavailable(
+    error: ListingUnavailableError, *, manifest_path: Path, today: date
+) -> int:
+    """Skip a run INSP blocked, unless the newest sitrep is stale.
+
+    Prints a GitHub Actions warning, or an error once the manifest's newest
+    publish date is older than STALE_AFTER or more than FUTURE_TOLERANCE
+    after today.
+
+    Returns:
+        0 to skip the run, 1 when the newest sitrep is stale or dated in the
+        future.
+    """
+    newest = pl.read_csv(manifest_path, schema=MANIFEST_SCHEMA)["publish_date"].max()
+    if not isinstance(newest, date):
+        raise ValueError(f"{manifest_path.name} has no publish dates") from error
+    # The date is printed in the PDF, so a typo could put it in the future
+    # and keep a long block from ever counting as stale.
+    if newest > today + FUTURE_TOLERANCE:
+        reason = " That date is in the future; correct publish_date in the manifest."
+    elif today - newest > STALE_AFTER:
+        reason = f" That is more than {STALE_AFTER.days} days ago."
+    else:
+        reason = ""
+    level = "error" if reason else "warning"
+    print(
+        f"::{level}::INSP did not serve its listing, so this run was skipped. "
+        f"The newest sitrep was published {newest}.{reason} {error}",
+        flush=True,
+    )
+    return 1 if reason else 0
+
+
+def mark_skipped() -> None:
+    """Tell later workflow steps that this run's download was skipped."""
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a") as file:
+            file.write(f"{SKIPPED_OUTPUT}\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run the command line; return 1 when the check finds a missing sitrep."""
+    """Run the command line; return 1 when the check finds a missing sitrep.
+
+    A run INSP blocks returns 0 unless the newest sitrep is stale.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "command",
@@ -764,9 +828,16 @@ def main(argv: list[str] | None = None) -> int:
         "SitRep post has no PDF in the manifest or a day has no sitrep",
     )
     args = parser.parse_args(argv)
-    if args.command == "check":
-        return check_complete()
-    download_all()
+    try:
+        if args.command == "check":
+            return check_complete()
+        download_all()
+    except ListingUnavailableError as error:
+        if args.command == "download":
+            mark_skipped()
+        return handle_unavailable(
+            error, manifest_path=MANIFEST_PATH, today=datetime.now(UTC).date()
+        )
     return 0
 
 
